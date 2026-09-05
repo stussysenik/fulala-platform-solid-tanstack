@@ -1,0 +1,34 @@
+{
+  "name": "fulala",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Fulala unified restaurant platform — Solid JS + TanStack Router + TanStack Query",
+  "scripts": {
+    "dev": "vite",
+    "dev:server": "tsx watch server/index.ts",
+    "build": "vite build",
+    "preview": "vite preview",
+    "serve": "node server/index.js",
+    "seed": "tsx server/db/seed.ts",
+    "db:reset": "tsx server/db/reset.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@tanstack/solid-query": "^5.102.8",
+    "@tanstack/solid-router": "^1.170.30",
+    "@tanstack/router-devtools": "^1.170.30",
+    "hono": "^4.13.7",
+    "solid-js": "^1.9.15"
+  },
+  "devDependencies": {
+    "@unocss/preset-uno": "^66.10.0",
+    "@unocss/preset-attributify": "^66.10.0",
+    "@unocss/transformer-directives": "^66.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.9.3",
+    "unocss": "^66.10.0",
+    "vite": "^7.3.6",
+    "vite-plugin-solid": "^2.11.14"
+  }
+}
