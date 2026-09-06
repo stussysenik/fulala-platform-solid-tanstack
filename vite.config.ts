@@ -29,6 +29,7 @@ export default defineConfig({
   resolve: {
     alias: { '~': resolve(__dirname, 'src') },
     conditions: ['browser', 'development', 'module'],
+    extensions: ['.ts', '.tsx', '.js', '.jsx', '.json'],
   },
   server: {
     port: Number(process.env.PORT ?? 3000),

@@ -6,6 +6,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import type { SQLInputValue, SQLOutputValue } from 'node:sqlite'
 import type { Category, GameProfile, LedgerEvent, MenuItem, Order, Role } from './types.ts'
 import { resolveUser } from './auth.ts'
 import { GENESIS_HASH } from './domain.ts'
@@ -401,13 +402,13 @@ export function listMenuByCategory(
 
 export function updateMenuItem(id: string, patch: Partial<MenuItem>): void {
   const sets: string[] = []
-  const vals: unknown[] = []
+  const vals: SQLInputValue[] = []
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue
     sets.push(`${k} = ?`)
     if (Array.isArray(v)) vals.push(JSON.stringify(v))
     else if (typeof v === 'boolean') vals.push(v ? 1 : 0)
-    else vals.push(v)
+    else vals.push(v as SQLInputValue)
   }
   if (sets.length === 0) return
   vals.push(Date.now(), id)
@@ -433,7 +434,7 @@ export function createMenuItem(item: Omit<MenuItem, 'createdAt' | 'updatedAt'>):
       full.isGlutenFree ? 1 : 0, full.portionGrams ?? null, full.servingSize ?? null,
       full.priceTiers ? JSON.stringify(full.priceTiers) : null, full.itemCode ?? null,
       full.optionGroups ? JSON.stringify(full.optionGroups) : null,
-      full.dietaryTags ? JSON.stringify(full.dietaryTags) : null, full.createdAt, full.updatedAt,
+      full.dietaryTags ? JSON.stringify(full.dietaryTags) : null, full.createdAt ?? null, full.updatedAt ?? null,
     )
   return full
 }
@@ -458,11 +459,11 @@ export function createCategory(cat: Omit<Category, 'isActive'> & { isActive?: bo
 
 export function updateCategory(id: string, patch: Partial<Category>): void {
   const sets: string[] = []
-  const vals: unknown[] = []
+  const vals: SQLInputValue[] = []
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue
     sets.push(`${k} = ?`)
-    vals.push(typeof v === 'boolean' ? (v ? 1 : 0) : v)
+    vals.push(typeof v === 'boolean' ? (v ? 1 : 0) : (v as SQLInputValue))
   }
   if (sets.length === 0) return
   vals.push(id)
@@ -791,14 +792,10 @@ export function listFloorPlans(activeOnly = true): FloorPlan[] {
   return getDb()
     .prepare(`SELECT * FROM floor_plans ${where} ORDER BY sortOrder`)
     .all()
-    .map(r => ({
-      id: (r as FloorPlan).id,
-      name: (r as FloorPlan).name,
-      level: (r as FloorPlan).level,
-      sortOrder: (r as FloorPlan).sortOrder,
-      isActive: (r as FloorPlan).isActive,
-      createdAt: (r as FloorPlan).createdAt,
-    }))
+    .map(r => {
+      const row = r as unknown as FloorPlan
+      return { id: row.id, name: row.name, level: row.level, sortOrder: row.sortOrder, isActive: row.isActive, createdAt: row.createdAt }
+    })
 }
 
 export function listDiningTables(activeOnly = true): DiningTable[] {
@@ -806,18 +803,10 @@ export function listDiningTables(activeOnly = true): DiningTable[] {
   return getDb()
     .prepare(`SELECT * FROM dining_tables ${where} ORDER BY sortOrder`)
     .all()
-    .map(r => ({
-      id: (r as DiningTable).id,
-      floorId: (r as DiningTable).floorId,
-      label: (r as DiningTable).label,
-      seats: (r as DiningTable).seats,
-      status: (r as DiningTable).status,
-      posX: (r as DiningTable).posX,
-      posY: (r as DiningTable).posY,
-      sortOrder: (r as DiningTable).sortOrder,
-      isActive: (r as DiningTable).isActive,
-      createdAt: (r as DiningTable).createdAt,
-    }))
+    .map(r => {
+      const row = r as unknown as DiningTable
+      return { id: row.id, floorId: row.floorId, label: row.label, seats: row.seats, status: row.status, posX: row.posX, posY: row.posY, sortOrder: row.sortOrder, isActive: row.isActive, createdAt: row.createdAt }
+    })
 }
 
 export function getDiningTableByToken(token: string): DiningTable | undefined {
@@ -1109,7 +1098,7 @@ export interface MenuAuditQuery {
 
 export function listMenuAudit(q: MenuAuditQuery = {}) {
   const where: string[] = []
-  const params: Record<string, unknown> = {}
+  const params: Record<string, SQLInputValue> = {}
   if (q.entityType) {
     where.push('entityType = $entityType')
     params.$entityType = q.entityType
@@ -1132,7 +1121,7 @@ export function listMenuAudit(q: MenuAuditQuery = {}) {
   }
   const sql = `SELECT * FROM menu_audit ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY at DESC LIMIT $limit`
   params.$limit = q.limit ?? 200
-  return getDb().prepare(sql).all(params) as Record<string, unknown>[]
+  return getDb().prepare(sql).all(params) as unknown as Record<string, SQLOutputValue>[]
 }
 
 // --- reservations repo --------------------------------------------------
@@ -1177,14 +1166,14 @@ export function insertReservation(r: Reservation): void {
       $tableId: r.tableId ?? null,
       $createdAt: r.createdAt,
       $updatedAt: r.updatedAt,
-    } as never)
+    } as unknown as Record<string, SQLInputValue>)
 }
 
 export function listReservations(
   by: { date?: string; phone?: string; status?: string } = {},
 ): Reservation[] {
   const clauses: string[] = []
-  const vals: unknown[] = []
+  const vals: SQLInputValue[] = []
   if (by.date) {
     clauses.push('date = ?')
     vals.push(by.date)
@@ -1200,7 +1189,7 @@ export function listReservations(
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
   const rows = getDb()
     .prepare(`SELECT * FROM reservations ${where} ORDER BY date, timeSlot`)
-    .all(...vals) as Record<string, unknown>[]
+    .all(...vals) as unknown as Record<string, SQLOutputValue>[]
   return rows.map(r => ({
     id: r.id as string,
     reservationType: r.reservationType as string,
@@ -1336,7 +1325,7 @@ export function getGalleryCategories(): string[] {
 export function listTvScreens(): { slug: string; title: string; subtitle: string | null; defaultCategory: string | null; isTvScreen: boolean; archived: boolean; season?: string }[] {
   return getDb()
     .prepare('SELECT slug, title, subtitle, defaultCategory, isTvScreen, archived, season FROM tv_screens ORDER BY title')
-    .all() as { slug: string; title: string; subtitle: string | null; defaultCategory: string | null; isTvScreen: boolean; archived: boolean; season?: string }[]
+    .all() as unknown as { slug: string; title: string; subtitle: string | null; defaultCategory: string | null; isTvScreen: boolean; archived: boolean; season?: string }[]
 }
 
 export function getCanvasDoc(slug: string): { slug: string; doc: string; published: boolean; updatedAt: number } | undefined {
@@ -1349,7 +1338,7 @@ export function getCanvasDoc(slug: string): { slug: string; doc: string; publish
 export function getDisplaySections(slug: string): { id: string; slug: string; sortOrder: number; config: unknown }[] {
   return getDb()
     .prepare('SELECT id, slug, sortOrder, config FROM display_sections WHERE slug = ? ORDER BY sortOrder')
-    .all(slug) as { id: string; slug: string; sortOrder: number; config: unknown }[]
+    .all(slug) as unknown as { id: string; slug: string; sortOrder: number; config: unknown }[]
 }
 
 // --- settings repo ------------------------------------------------------

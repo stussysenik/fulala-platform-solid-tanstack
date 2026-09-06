@@ -74,7 +74,7 @@ export function openSessionFromScan(token: string): ScanResult {
 }
 
 export function resolveTableSession(token: string): TableSession | null {
-  return getTableSession(token)
+  return getTableSession(token) ?? null
 }
 
 export function endTableSession(token: string): void {

@@ -28,7 +28,7 @@ export const unprocessable = (msg: string) => new HttpError(422, msg)
 export function handle(
   fn: (c: Context) => Promise<unknown> | unknown,
 ): (c: Context, next: Next) => Promise<Response> {
-  return async (c: Context, next: Next) => {
+  return async (c: Context, _next: Next) => {
     try {
       const result = await fn(c)
       if (result instanceof Response) return result
@@ -38,7 +38,7 @@ export function handle(
         return c.json({ error: err.message, code: 'validation' }, 422)
       }
       if (err instanceof HttpError) {
-        return c.json({ error: err.message, code: err.code }, err.statusCode)
+        return c.json({ error: err.message, code: err.code }, err.statusCode as Parameters<typeof c.json>[1])
       }
       // Unexpected — log and 500.
       console.error('[server] unhandled error:', err)

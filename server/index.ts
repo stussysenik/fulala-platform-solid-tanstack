@@ -6,16 +6,22 @@
 // ============================================================================
 
 import { Hono } from 'hono'
-import { serveStatic } from 'hono/bun'
 import { cors } from 'hono/cors'
 import { logger } from 'hono/logger'
-import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
-import { appendEvent, computeTotals, lineUnitPrice } from './lib/domain.ts'
-import { statusColor, statusLabel, getInitialStatus } from './lib/order-state-machine.ts'
-import { handle, HttpError, unauthorized, forbidden, notFound, conflict, unprocessable } from './lib/handle.ts'
-import { authContext, guardRoutes, type AuthUser } from './middleware/auth.ts'
-import { login, logout, register, resolveUser, hasRole } from './lib/auth.ts'
-import { parseLoginInput, parseRegisterInput, parseOrderInput, parseTransitionInput, parseReservationInput, parseCustomizerPatch, parseCreateMenuItem, parseCreateCategory, ValidationError } from './lib/validate.ts'
+import type { Context } from 'hono'
+import type { SQLInputValue } from 'node:sqlite'
+import { setCookie, deleteCookie } from 'hono/cookie'
+
+// Hono's default Context types c.req.param(key) as string | undefined.
+// Path params are guaranteed present once a route matches, so this typed
+// accessor keeps call sites honest without scattering `!` everywhere.
+const param = (c: Context, key: string) => c.req.param(key)!
+import { appendEvent, computeTotals, lineUnitPrice, promisedAt, urgencyOf, summariseDay } from './lib/domain.ts'
+import { getInitialStatus } from './lib/order-state-machine.ts'
+import { handle, HttpError, unauthorized, notFound, conflict, unprocessable } from './lib/handle.ts'
+import { authContext, guardRoutes } from './middleware/auth.ts'
+import { login, logout, register } from './lib/auth.ts'
+import { parseLoginInput, parseRegisterInput, parseOrderInput, parseTransitionInput, parseCustomizerPatch, parseCreateMenuItem, parseCreateCategory } from './lib/validate.ts'
 import { levelForXp, xpForOrder, evaluateAchievements } from './lib/game.ts'
 import { openSessionFromScan, resolveTableSession, provisionQr, rotateQr } from './lib/qr.ts'
 import * as db from './lib/db.ts'
@@ -30,6 +36,18 @@ app.use('*', guardRoutes)
 
 const SITE_URL = process.env.SITE_URL ?? 'http://localhost:3000'
 const LEAD_MINUTES = Number(process.env.KDS_LEAD_MINUTES ?? 15)
+
+// Global error handler — maps our HttpError (thrown in middleware or handlers)
+// to a JSON response with the right status. Without this, middleware-thrown
+// HttpErrors fall through to Hono's default 500.
+app.onError((err, c) => {
+  if (err instanceof HttpError) {
+    return c.json({ error: err.message, code: err.code }, err.statusCode as Parameters<typeof c.json>[1])
+  }
+  console.error('[server] unhandled error:', err)
+  const message = err instanceof Error ? err.message : 'internal error'
+  return c.json({ error: message, code: 'internal' }, 500)
+})
 
 function isSecure(c: { req: { header: (k: string) => string | undefined } }): boolean {
   return c.req.header('x-forwarded-proto') === 'https'
@@ -56,8 +74,11 @@ app.post('/api/auth/register', handle(async c => {
 }))
 
 app.post('/api/auth/logout', handle(c => {
-  const token = tokenFrom(c)
-  if (token) logout(token)
+  const cookieHeader = c.req.header('cookie')
+  if (cookieHeader) {
+    const match = cookieHeader.match(/(?:^|;\s*)fulala_token=([^;]+)/)
+    if (match) logout(decodeURIComponent(match[1]!))
+  }
   deleteCookie(c, 'fulala_token', { path: '/' })
   return { ok: true }
 }))
@@ -112,7 +133,7 @@ app.post('/api/menu', handle(async c => {
     description: input.description, imageUrl: input.imageUrl, nameLocal: input.nameLocal,
     nameChinese: input.nameChinese, signatureEmoji: input.signatureEmoji, quantity: input.quantity,
     isSweet: input.isSweet, isFeatured: input.isFeatured, isGlutenFree: input.isGlutenFree,
-    allergens: input.allergens, dietaryTags: input.dietaryTags, portionGrams: input.portionGrams,
+    allergens: input.allergens, dietaryTags: input.dietaryTags as Parameters<typeof db.createMenuItem>[0]['dietaryTags'], portionGrams: input.portionGrams,
     servingSize: input.servingSize, nameGerman: input.nameGerman,
   })
   await db.recordMenuAudit({ actor, entityType: 'item', entityId: item.id, action: 'create', after: item })
@@ -128,7 +149,7 @@ app.post('/api/menu/categories', handle(async c => {
 }))
 
 app.patch('/api/menu/categories/:id', handle(async c => {
-  const id = c.req.param('id')
+  const id = param(c, 'id')
   const patch = parseCustomizerPatch(await c.req.json())
   if (!db.getCategoryById(id)) throw notFound('category not found')
   // category-specific fields only
@@ -140,7 +161,7 @@ app.patch('/api/menu/categories/:id', handle(async c => {
 }))
 
 app.patch('/api/menu/categories/:id/toggle', handle(c => {
-  const id = c.req.param('id')
+  const id = param(c, 'id')
   const cat = db.getCategoryById(id)
   if (!cat) throw notFound('category not found')
   db.setCategoryActive(id, !cat.isActive)
@@ -199,7 +220,6 @@ app.post('/api/order', handle(async c => {
     note: input.note, ...totals, createdBy: 'waiter' as const, createdAt: now, dueAt: now,
     dailyNumber, dayKey,
   }
-  const { payments: _p, lines: _l, ...orderRow } = order
 
   // 4. Persist order (payments array stored separately).
   db.insertOrder(order as never)
@@ -244,19 +264,19 @@ app.get('/api/orders', handle(c => {
 }))
 
 app.get('/api/orders/:id', handle(c => {
-  const order = db.getOrder(c.req.param('id'))
+  const order = db.getOrder(param(c, 'id'))
   if (!order) throw notFound('order not found')
   return order
 }))
 
 app.get('/api/order/:id/ledger', handle(c => {
-  const id = c.req.param('id')
+  const id = param(c, 'id')
   const head = db.getLedgerHead(id)
   return { head, orderId: id }
 }))
 
 app.patch('/api/order/:id', handle(async c => {
-  const id = c.req.param('id')
+  const id = param(c, 'id')
   const order = db.getOrder(id)
   if (!order) throw notFound('order not found')
   const input = parseTransitionInput(await c.req.json())
@@ -293,7 +313,6 @@ app.get('/api/board', handle(() => {
   const open = db.listOpenOrders()
   type Urgency = 'later' | 'soon' | 'now' | 'overdue'
   const URGENCY_RANK: Record<Urgency, number> = { overdue: 0, now: 1, soon: 2, later: 3 }
-  const { promisedAt, urgencyOf, summariseDay } = require('./lib/domain.ts') as typeof import('./lib/domain.ts')
 
   const rows = open.map(o => {
     const due = promisedAt(o.dueAt, o.createdAt, LEAD_MINUTES)
@@ -343,7 +362,8 @@ app.get('/api/events', handle(c => {
       icon: eventIcon(e.type as string),
     }
   })
-  return { events: enriched, latestAt: events.length ? events[0].at as number : since }
+  const latest = events[0]
+  return { events: enriched, latestAt: latest ? latest.at as number : since }
 }))
 
 function describeEvent(type: string, status?: string, tender?: string, amount?: number): string {
@@ -410,7 +430,7 @@ app.get('/api/tv/accent', handle(c => {
 }))
 
 app.get('/api/tv/:slug', handle(c => {
-  const slug = c.req.param('slug')
+  const slug = param(c, 'slug')
   const screen = db.getTvScreen(slug)
   if (!screen) throw notFound('screen not found')
   const sections = db.getDisplaySections(slug)
@@ -501,7 +521,7 @@ app.get('/api/reservations/availability', handle(c => {
   return { freeTables: db.listFreeTables(date, timeSlot, partySize) }
 }))
 
-app.get('/api/reservations/space', handle(c => {
+app.get('/api/reservations/space', handle(() => {
   return { spaces: [] }
 }))
 
@@ -511,7 +531,7 @@ app.get('/api/reservations/calendar', handle(c => {
 }))
 
 app.patch('/api/reservations/:id', handle(async c => {
-  const id = c.req.param('id')
+  const id = param(c, 'id')
   const body = (await c.req.json()) as { status?: string; tableId?: string }
   const r = db.getReservation(id)
   if (!r) throw notFound('reservation not found')
@@ -521,7 +541,7 @@ app.patch('/api/reservations/:id', handle(async c => {
 }))
 
 app.post('/api/reservations/cancel.post', handle(c => {
-  const id = c.req.param('id') ?? c.req.query().id
+  const id = param(c, 'id') ?? c.req.query().id
   if (!id) throw unprocessable('id required')
   db.updateReservationStatus(id, 'cancelled')
   return { ok: true }
@@ -645,7 +665,7 @@ app.post('/api/payments/intent', handle(async c => {
   return { clientSecret: `${id}_secret_stub`, paymentIntentId: id, amount: order.total, provider: 'stripe' }
 }))
 
-app.post('/api/payments/webhook', handle(async c => {
+app.post('/api/payments/webhook', handle(async () => {
   // Stub webhook — accept and 200.
   return { received: true }
 }))
@@ -659,14 +679,16 @@ app.get('/api/admin/seating', handle(() => {
   const tables = db.getDb().prepare('SELECT * FROM dining_tables WHERE isActive = 1 ORDER BY sortOrder').all() as { id: string; floorId: string | null; label: string; seats: number; status: string; posX: number | null; posY: number | null; sortOrder: number }[]
   const codes = db.getDb().prepare('SELECT id, tableId, token, url, createdAt, rotatedAt FROM qr_codes WHERE isActive = 1').all() as { id: string; tableId: string; token: string; url: string | null; createdAt: number; rotatedAt: number | null }[]
   const qrByTable = new Map(codes.map(c => [c.tableId, c]))
-  const tablesByFloor = new Map<string, typeof tables>()
+  type TableRow = (typeof tables)[number]
+  type TableWithQr = TableRow & { qr: (typeof codes)[number] | null }
+  const tablesByFloor = new Map<string, TableWithQr[]>()
   for (const t of tables) {
     const key = t.floorId ?? 'unassigned'
     const arr = tablesByFloor.get(key) ?? []
     arr.push({ ...t, qr: qrByTable.get(t.id) ?? null })
     tablesByFloor.set(key, arr)
   }
-  const result: { id: string; name: string; level: string | null; sortOrder: number; tables: (typeof tables)[number][] }[] = floors.map(f => ({ ...f, tables: tablesByFloor.get(f.id) ?? [] }))
+  const result: { id: string; name: string; level: string | null; sortOrder: number; tables: TableWithQr[] }[] = floors.map(f => ({ ...f, tables: tablesByFloor.get(f.id) ?? [] }))
   const unassigned = tablesByFloor.get('unassigned')
   if (unassigned) result.push({ id: 'unassigned', name: 'Unassigned', level: null, sortOrder: 999, tables: unassigned })
   return result
@@ -731,19 +753,19 @@ app.post('/api/admin/qr/index', handle(async c => {
 }))
 
 app.patch('/api/admin/qr/:tableId', handle(async c => {
-  const tableId = c.req.param('tableId')
+  const tableId = param(c, 'tableId')
   const code = rotateQr(tableId, SITE_URL)
   return { ok: true, code }
 }))
 
 app.patch('/api/admin/qr/:tableId/deactivate', handle(async c => {
-  const tableId = c.req.param('tableId')
+  const tableId = param(c, 'tableId')
   db.getDb().prepare('UPDATE qr_codes SET isActive = 0, rotatedAt = ? WHERE tableId = ? AND isActive = 1').run(Date.now(), tableId)
   return { ok: true }
 }))
 
 app.post('/api/admin/tables/:id/session.post', handle(c => {
-  const tableId = c.req.param('id')
+  const tableId = param(c, 'id')
   const session = db.openTableSession(tableId)
   return { ok: true, session }
 }))
@@ -763,7 +785,7 @@ app.get('/api/admin/reservations/free-tables', handle(c => {
 }))
 
 app.post('/api/admin/reservations/:id/assign', handle(async c => {
-  const id = c.req.param('id')
+  const id = param(c, 'id')
   const body = (await c.req.json()) as { tableId?: string }
   if (!body.tableId) throw unprocessable('tableId required')
   db.assignTable(id, body.tableId)
@@ -788,7 +810,7 @@ app.post('/api/admin/layouts', handle(async c => {
   return db.createLayout(pageType, layoutType)
 }))
 
-app.post('/api/admin/layouts/init', handle(c => {
+app.post('/api/admin/layouts/init', handle(async c => {
   const body = (await c.req.json()) as { pageType?: string }
   return { ok: true, pageType: body?.pageType ?? 'display' }
 }))
@@ -796,19 +818,19 @@ app.post('/api/admin/layouts/init', handle(c => {
 app.post('/api/admin/layouts/migrate', handle(() => ({ ok: true })))
 
 app.put('/api/admin/layouts/:id', handle(async c => {
-  const id = c.req.param('id')
+  const id = param(c, 'id')
   const body = (await c.req.json()) as Record<string, unknown>
   db.getDb().prepare('UPDATE layouts SET config = ? WHERE id = ?').run(JSON.stringify(body), id)
   return { ok: true }
 }))
 
 app.delete('/api/admin/layouts/:id', handle(c => {
-  db.getDb().prepare('DELETE FROM layouts WHERE id = ?').run(c.req.param('id'))
+  db.getDb().prepare('DELETE FROM layouts WHERE id = ?').run(param(c, 'id'))
   return { ok: true }
 }))
 
 app.post('/api/admin/layouts/:id/activate', handle(c => {
-  const id = c.req.param('id')
+  const id = param(c, 'id')
   const layout = db.getDb().prepare('SELECT pageType FROM layouts WHERE id = ?').get(id) as { pageType: string } | undefined
   if (layout) {
     db.getDb().prepare('UPDATE layouts SET isActive = 0 WHERE pageType = ?').run(layout.pageType)
@@ -840,7 +862,7 @@ app.post('/api/admin/displays', handle(async c => {
 }))
 
 app.patch('/api/admin/displays/:slug', handle(async c => {
-  const slug = c.req.param('slug')
+  const slug = param(c, 'slug')
   const body = (await c.req.json()) as { title?: string; subtitle?: string; defaultCategory?: string; archived?: boolean }
   const rawDb = db.getDb()
   rawDb.prepare('UPDATE tv_screens SET title = COALESCE(?, title), subtitle = COALESCE(?, subtitle), defaultCategory = COALESCE(?, defaultCategory), archived = COALESCE(?, archived) WHERE slug = ?').run(body.title ?? null, body.subtitle ?? null, body.defaultCategory ?? null, body.archived == null ? null : (body.archived ? 1 : 0), slug)
@@ -861,18 +883,18 @@ app.post('/api/admin/displays/toggle', handle(async c => {
 }))
 
 app.post('/api/admin/displays/:slug/toggle-active', handle(c => {
-  const slug = c.req.param('slug')
+  const slug = param(c, 'slug')
   const current = db.getSetting(`display.active.${slug}`) ?? '1'
   db.setSetting(`display.active.${slug}`, current === '1' ? '0' : '1')
   return { ok: true, active: current !== '1' }
 }))
 
 app.get('/api/admin/displays/:slug/sections', handle(c => {
-  return { sections: db.getDisplaySections(c.req.param('slug')) }
+  return { sections: db.getDisplaySections(param(c, 'slug')) }
 }))
 
 app.put('/api/admin/displays/:slug/sections', handle(async c => {
-  const slug = c.req.param('slug')
+  const slug = param(c, 'slug')
   const body = (await c.req.json()) as { sections?: { id?: string; sortOrder?: number; config?: unknown }[] }
   const rawDb = db.getDb()
   rawDb.prepare('DELETE FROM display_sections WHERE slug = ?').run(slug)
@@ -888,13 +910,13 @@ app.put('/api/admin/displays/:slug/sections', handle(async c => {
 // ============================================================================
 
 app.get('/api/canvas/:slug', handle(c => {
-  const doc = db.getCanvasDoc(c.req.param('slug'))
+  const doc = db.getCanvasDoc(param(c, 'slug'))
   if (!doc) throw notFound('canvas not found')
   return doc
 }))
 
 app.put('/api/canvas/:slug', handle(async c => {
-  const slug = c.req.param('slug')
+  const slug = param(c, 'slug')
   const body = (await c.req.json()) as { doc?: string }
   if (!body.doc) throw unprocessable('doc required')
   db.getDb().prepare('INSERT INTO canvas_docs (slug, doc, published, updatedAt) VALUES (?, ?, 0, ?) ON CONFLICT(slug) DO UPDATE SET doc = excluded.doc, updatedAt = excluded.updatedAt').run(slug, body.doc, Date.now())
@@ -902,7 +924,7 @@ app.put('/api/canvas/:slug', handle(async c => {
 }))
 
 app.post('/api/canvas/:slug/publish', handle(c => {
-  const slug = c.req.param('slug')
+  const slug = param(c, 'slug')
   const canvas = db.getCanvasDoc(slug)
   if (!canvas) throw notFound('canvas not found')
   db.getDb().prepare('UPDATE canvas_docs SET published = 1, updatedAt = ? WHERE slug = ?').run(Date.now(), slug)
@@ -926,25 +948,28 @@ function adminCrud(prefix: string, table: string) {
     const id = crypto.randomUUID()
     // Minimal insert — store the whole payload as JSON in the name/description columns via dynamic insert.
     const rawDb = db.getDb()
-    const cols = rawDb.prepare(`PRAGMA table_info(${table})`).all() as { name: string; notnull: number; dflt_value: string | null }[]
+    type ColInfo = { name: string; notnull: number; dflt_value: string | null }
+    const cols = rawDb.prepare(`PRAGMA table_info(${table})`).all() as ColInfo[]
     const colNames = cols.map(c => c.name)
     const useCols = colNames.filter(c => c !== 'id' && c !== 'createdAt')
-    const values: Record<string, unknown> = { id, createdAt: Date.now() }
-    for (const col of useCols) { values[col] = body[col] ?? null }
-    rawDb.prepare(`INSERT INTO ${table} (${['id', ...useCols, 'createdAt'].join(',')}) VALUES (${['id', ...useCols, 'createdAt'].map(() => '?').join(',')})`).run(['id', ...useCols, 'createdAt'].map(k => values[k]))
+    const values = new Map<string, SQLInputValue>([['id', id], ['createdAt', Date.now()]])
+    for (const col of useCols) { values.set(col, (body[col] ?? null) as SQLInputValue) }
+    const insertCols = ['id', ...useCols, 'createdAt']
+    const insertParams: SQLInputValue[] = insertCols.map(k => values.get(k)!)
+    rawDb.prepare(`INSERT INTO ${table} (${insertCols.join(',')}) VALUES (${insertCols.map(() => '?').join(',')})`).run(...insertParams)
     return { ok: true, id }
   }))
   app.put(`/api/admin/events/${prefix}/:id`, handle(async c => {
-    const id = c.req.param('id')
+    const id = param(c, 'id')
     const body = (await c.req.json()) as Record<string, unknown>
     const sets: string[] = []
-    const vals: unknown[] = []
-    for (const [k, v] of Object.entries(body)) { sets.push(`${k} = ?`); vals.push(typeof v === 'object' ? JSON.stringify(v) : v) }
+    const vals: SQLInputValue[] = []
+    for (const [k, v] of Object.entries(body)) { sets.push(`${k} = ?`); vals.push(typeof v === 'object' ? JSON.stringify(v) : (v as SQLInputValue)) }
     if (sets.length) { vals.push(id); db.getDb().prepare(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`).run(...vals) }
     return { ok: true }
   }))
   app.delete(`/api/admin/events/${prefix}/:id`, handle(c => {
-    db.getDb().prepare(`DELETE FROM ${table} WHERE id = ?`).run(c.req.param('id'))
+    db.getDb().prepare(`DELETE FROM ${table} WHERE id = ?`).run(param(c, 'id'))
     return { ok: true }
   }))
 }
@@ -967,7 +992,7 @@ app.post('/api/admin/gallery/index', handle(async c => {
 }))
 
 app.delete('/api/admin/gallery/:id', handle(c => {
-  db.getDb().prepare('DELETE FROM gallery_images WHERE id = ?').run(c.req.param('id'))
+  db.getDb().prepare('DELETE FROM gallery_images WHERE id = ?').run(param(c, 'id'))
   return { ok: true }
 }))
 
@@ -993,7 +1018,7 @@ app.get('/api/admin/settings/presets', handle(() => ({
 })))
 app.get('/api/admin/settings/presets/:name', handle(c => {
   const presets: Record<string, { primary: string; accent: string }> = { classic: { primary: '#e83636', accent: '#1a1a1a' }, jade: { primary: '#0f766e', accent: '#1a1a1a' }, gold: { primary: '#d4a017', accent: '#1a1a1a' } }
-  return { preset: presets[c.req.param('name')] ?? presets.classic }
+  return { preset: presets[param(c, 'name')] ?? presets.classic }
 }))
 app.post('/api/admin/settings/presets', handle(async c => {
   const body = (await c.req.json()) as { name?: string }
@@ -1020,10 +1045,10 @@ app.post('/api/admin/stores', handle(async c => {
   return { ok: true }
 }))
 app.patch('/api/admin/stores/:id', handle(async c => {
-  const id = c.req.param('id')
+  const id = param(c, 'id')
   const body = (await c.req.json()) as Record<string, unknown>
-  const sets: string[] = []; const vals: unknown[] = []
-  for (const [k, v] of Object.entries(body)) { sets.push(`${k} = ?`); vals.push(v) }
+  const sets: string[] = []; const vals: SQLInputValue[] = []
+  for (const [k, v] of Object.entries(body)) { sets.push(`${k} = ?`); vals.push(typeof v === 'object' ? JSON.stringify(v) : (v as SQLInputValue)) }
   if (sets.length) { vals.push(id); db.getDb().prepare(`UPDATE stores SET ${sets.join(', ')} WHERE id = ?`).run(...vals) }
   return { ok: true }
 }))
@@ -1033,13 +1058,12 @@ app.patch('/api/admin/stores/:id', handle(async c => {
 // ============================================================================
 
 app.get('/t/:token', handle(c => {
-  const token = c.req.param('token')
+  const token = param(c, 'token')
   const q = c.req.query()
   const rawDb = db.getDb()
   const existing = rawDb.prepare('SELECT id, isActive FROM qr_codes WHERE token = ?').get(token) as { id: string; isActive: number } | undefined
   if (!existing) return c.redirect('/order?scan=invalid', 302)
   if (!existing.isActive) return c.redirect('/order?scan=inactive', 302)
-  const { openSessionFromScan } = require('./lib/qr.ts') as typeof import('./lib/qr.ts')
   const { session, table } = openSessionFromScan(token)
   const displayLabel = q.t ?? table.label
   setCookie(c, 'table_session', session.token, { httpOnly: true, sameSite: 'lax', secure: isSecure(c), maxAge: 60 * 60 * 12, path: '/' })
@@ -1053,19 +1077,14 @@ app.get('/t/:token', handle(c => {
 
 app.get('/api/health', handle(() => ({ ok: true, ts: Date.now() })))
 
-// --- token helper --------------------------------------------------------
-function tokenFrom(c: { req: { header: (k: string) => string | undefined }, header: (k: string) => string | undefined }): string | null {
-  const auth = c.req.header('authorization')
-  if (auth && auth.startsWith('Bearer ')) return auth.slice(7)
-  const cookieHeader = c.req.header('cookie')
-  if (cookieHeader) {
-    const match = cookieHeader.match(/(?:^|;\s*)fulala_token=([^;]+)/)
-    if (match) return decodeURIComponent(match[1]!)
-  }
-  return null
+// --- Node bootstrap (Bun auto-serves the default export; Node needs this) ---
+declare const Bun: { serve: unknown } | undefined
+if (typeof Bun === 'undefined') {
+  const { serve } = await import('@hono/node-server')
+  const PORT = Number(process.env.PORT ?? 3001)
+  serve({ fetch: app.fetch, port: PORT }, () => {
+    console.log(`[fulala] API listening on http://localhost:${PORT}`)
+  })
 }
-
-// --- static food assets (dev) --------------------------------------------
-app.use('/food/*', serveStatic({ root: './public' }))
 
 export default app

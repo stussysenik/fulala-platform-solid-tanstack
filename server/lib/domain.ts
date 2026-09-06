@@ -21,7 +21,7 @@ export function tierPrice(tiers: PriceTier[], quantity: number): number {
     t => !Number.isNaN(Number(t.quantity)) && quantity >= Number(t.quantity),
   )
   if (eligible.length === 0) return tiers[0]?.price ?? 0
-  return eligible.reduce((best, t) => (t.price < best ? t.price : best), eligible[0]?.price)
+  return eligible.reduce((best, t) => (t.price < best ? t.price : best), eligible[0]?.price ?? 0)
 }
 
 export function lineUnitPrice(

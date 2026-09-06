@@ -6,7 +6,7 @@
 
 import type { Context, Next } from 'hono'
 import { unauthorized, forbidden } from '../lib/handle.ts'
-import { hasRole, resolveUser, type User } from '../lib/auth.ts'
+import { hasRole, resolveUser } from '../lib/auth.ts'
 
 // prefix -> minimum role required
 const GUARDS: { prefix: string; minRole: Parameters<typeof hasRole>[1] }[] = [
